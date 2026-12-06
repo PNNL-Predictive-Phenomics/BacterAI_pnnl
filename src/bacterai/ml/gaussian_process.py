@@ -6,6 +6,9 @@ import numpy as np
 from sklearn.metrics import mean_squared_error, r2_score
 from scipy.stats import multivariate_normal
 
+GPR_MODEL_FILE = "gpr_model.pth"            # full model object (written by train_new_GP)
+GPR_LIKELIHOOD_FILE = "gpr_likelihood.pth"  # likelihood state_dict (written by train_new_GP)
+ 
 # Code built from generative AI, based on operations and parameters from gpr_lib.R
 
 # Define a simple GP Model
@@ -21,11 +24,13 @@ class ExactGPModel(gpytorch.models.ExactGP):
         return gpytorch.distributions.MultivariateNormal(mean_x, covar_x)
 
 
-def train_new_GP(X, y, model_path, d=0.1, g=0.1, max_iter=100, lr=0.1, verbosity=2):
+def train_new_GP(X, y, model_path, d=0.1, g=0.1, max_iter=100, lr=0.1, verbosity=1):
     # Convert data to tensors
     # ensure memory-block contiguity in train_x and model training tensor-format data or they will appear unequal the model(train_x) code below will fail
     train_x = torch.tensor(X, dtype=torch.float32).contiguous()
-    train_y = torch.tensor(y, dtype=torch.float32).contiguous()
+    #train_y = torch.tensor(y, dtype=torch.float32).contiguous()
+    
+    train_y = torch.tensor(y, dtype=torch.float32).reshape(-1).contiguous()  # GP needs 1-D targets
     
     # Initialize likelihood and model
     likelihood = gpytorch.likelihoods.GaussianLikelihood()
@@ -49,6 +54,7 @@ def train_new_GP(X, y, model_path, d=0.1, g=0.1, max_iter=100, lr=0.1, verbosity
     #print("train_x values:", train_x)
     #print("model.train_inputs[0] values:", model.train_inputs[0])
 
+    print_every=10
     for i in range(max_iter):
         optimizer.zero_grad()  # Zero gradients from previous iteration
         output = model(train_x)
@@ -58,8 +64,12 @@ def train_new_GP(X, y, model_path, d=0.1, g=0.1, max_iter=100, lr=0.1, verbosity
         model.train()
         likelihood.train()
         
+        it = i+1
+        if verbosity==1 and (it % print_every == 0 or it == 1 or it == max_iter):
+            print(f'Iter {it}/{max_iter} | Train loss: {loss.item():.4f}')
+            
         if verbosity > 1:
-            print(f'Iter {i + 1}/{max_iter} | Train loss: {loss.item():.4f}')
+            print(f'Iter {it}/{max_iter} | Train loss: {loss.item():.4f}')
     
     # Final MSE calculation after training completes
     with torch.no_grad(), gpytorch.settings.fast_pred_var(), gpytorch.settings.debug(False):
@@ -71,9 +81,11 @@ def train_new_GP(X, y, model_path, d=0.1, g=0.1, max_iter=100, lr=0.1, verbosity
     print(f'Final MSE: {final_mse:.4f}')
     print(f'Final R2: {final_r2:.4f}')
     
-    torch.save(model.state_dict(), os.path.join(model_path, "gpr_model.pth"))
-    torch.save(likelihood.state_dict(), os.path.join(model_path, "gpr_likelihood.pth"))
+   # torch.save(model.state_dict(), os.path.join(model_path, "gpr_model.pth"))
+    torch.save(likelihood.state_dict(), os.path.join(model_path, GPR_LIKELIHOOD_FILE))
     
+    torch.save(model, os.path.join(model_path, GPR_MODEL_FILE))  # model + likelihood + training data
+               
     return model, likelihood
 
 
@@ -88,7 +100,11 @@ def make_positive_semidefinite(matrix):
 
 def sample_GP(model, likelihood, X, n_samples=1):
     # Convert data to tensor
-    test_x = torch.tensor(X, dtype=torch.float32)
+    #test_x = torch.tensor(X, dtype=torch.float32)
+    # Match the model's device and dtype (works on CPU and CUDA)
+    p = next(model.parameters())
+    test_x = torch.as_tensor(np.atleast_2d(np.asarray(X, dtype=np.float32)),
+                             dtype=p.dtype, device=p.device)
     
     # Set into evaluation mode
     model.eval()
@@ -98,9 +114,11 @@ def sample_GP(model, likelihood, X, n_samples=1):
         observed_pred = likelihood(model(test_x))
     
     # Get the mean and covariance
-    mean = observed_pred.mean.numpy()
-    cov = observed_pred.covariance_matrix.numpy()
-
+   # mean = observed_pred.mean.numpy()
+   # cov = observed_pred.covariance_matrix.numpy()
+    # Move to CPU before converting to NumPy
+    mean = observed_pred.mean.cpu().numpy()
+    cov = observed_pred.covariance_matrix.cpu().numpy()
     # ensure covariance matrix is symmetric
     cov = (cov + cov.T) / 2
 

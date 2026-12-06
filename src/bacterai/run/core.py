@@ -274,7 +274,7 @@ def process_results(
     results = results.sort_values(["fitness", "depth"], ascending=False)
     if "frontier_type" not in results.columns:
         results["frontier_type"] = "FRONTIER"
-        print("Added 'frontier_type' column")
+       # print("Added 'frontier_type' column")
     if not plot_only:
         results.to_csv(os.path.join(folder, "results_all.csv"), index=None)
 

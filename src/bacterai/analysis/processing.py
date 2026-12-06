@@ -60,7 +60,12 @@ def softmax(scores, k=1):
     """
     Compute softmax with random tiebreak.
     """
-    exps = np.exp(k * scores)
+    
+    z = k * np.asarray(scores, dtype=np.float64)
+    z = z - np.max(z)              # largest exponent is now 0 -> exp() <= 1
+    exps = np.exp(z)
+
+   # exps = np.exp(k * scores)
     if np.isinf(exps.sum()):
         # perform max if sum is infinite, split among all maxes
         row_maxes = scores.max()
