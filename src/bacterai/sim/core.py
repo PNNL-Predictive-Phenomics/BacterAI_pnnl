@@ -155,7 +155,8 @@ def rollout_trajectory(model, states, ingredients_pd, n_trajectories, threshold,
             trajectory_states[row_idx, chosen_action] = available_values[row_idx][chosen_action]
 
         # Obtain predicted fitnesses for action taken for each tracjectory
-        results, _ = model.evaluate(trajectory_states)
+       # results, _ = model.evaluate(trajectory_states)
+        results, _ = model.predict(trajectory_states)
 
         # Obtain results below threshold
         no_grows = np.argwhere(results < threshold)[:, 0]
@@ -404,7 +405,8 @@ def perform_simulations(
                 choices = [action]
 
             # Get growth prediction of candidate states
-            results, results_vars = model.evaluate(candidate_states)
+            #results, results_vars = model.evaluate(candidate_states)
+            results, results_vars = model.predict(candidate_states)
 
             # Pick highest predicted growth as best action
             best_action_idx = np.argsort(results)[-1]
@@ -484,14 +486,14 @@ def perform_simulations(
                         batch_set.add(key)
                         tq.update()
                         st_print = np.round(st, decimals=2)  # round decimals for printing
-                        print(f"\n\tADDED: {st_rounded} - {ft}")
+                        #print(f"\n\tADDED: {st_rounded} - {ft}")
                         if sim_type == SimType.ROLLOUT_PROB:
                             n_found_but_exists -= 1
                             n_found_but_exists = max(n_found_but_exists, 0)
                     else:
                         if sim_type == SimType.ROLLOUT_PROB:
                             n_found_but_exists += 1
-                        print(f"\n\tEXISTS: {st_rounded} - {ft}")
+                        #print(f"\n\tEXISTS: {st_rounded} - {ft}")
 
                     if len(batch) >= n:
                         break

@@ -2,6 +2,9 @@ import os
 import random
 import time
 
+import re
+
+
 import torch
 from torch import nn
 from torch.utils.data import Dataset, DataLoader
@@ -15,6 +18,7 @@ from sklearn.metrics import r2_score
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
+BAG_MODEL_PATTERN = re.compile(r"^bag_model_(\d+)\.pkl$")
 
 class DatasetAminoAcids(Dataset):
     def __init__(self, X, y=None, mode="train"):
@@ -38,15 +42,18 @@ class DatasetAminoAcids(Dataset):
             return X_
 
 
-def split_data(path, train_size=0.15, test_size=0.25):
+def split_data(path, train_size=0.80, test_size=0.20):
     data = pd.read_csv(path, index_col=None, header=0)
     print(data)
     if "environment" in data.columns:
         data = data.drop(columns="environment")
 
-    X, y = data[data.columns[:-1]].to_numpy(), data["growth"].to_numpy()
+    X = data.drop(columns="growth").to_numpy()
+    y = data["growth"].to_numpy()
+
+    #X, y = data[data.columns[:-1]].to_numpy(), data["growth"].to_numpy()
     X_train, X_test, y_train, y_test = train_test_split(
-        X, y, train_size=train_size, test_size=test_size
+        X, y, train_size=train_size, test_size=test_size, random_state=42
     )
 
     data_train = DatasetAminoAcids(X_train, y_train)
@@ -78,30 +85,189 @@ class NeuralNetwork(nn.Module):
         return pred
 
     def evaluate(self, x):
-        x = torch.from_numpy(np.array(x)).float().to(DEVICE)
-        y = self.forward(x).to("cpu").detach().numpy().flatten()
-        return y
+        p = next(self.parameters())
+        x = torch.as_tensor(np.asarray(x, dtype=np.float32), dtype=p.dtype, device=p.device)
+        with torch.no_grad():
+            y = self.forward(x)
+        return y.cpu().numpy().flatten()
 
 
-def threshold(data, value):
-    data[data >= value] = 1
-    data[data < value] = 0
-    return data
+def _bag_model_entries(folder):
+    """(bag index, path) for every bag_model_<i>.pkl, sorted by index."""
+    if not os.path.isdir(folder):
+        return []
+    entries = []
+    for name in os.listdir(folder):
+        m = BAG_MODEL_PATTERN.match(name)
+        if m:
+            entries.append((int(m.group(1)), os.path.join(folder, name)))
+    return sorted(entries)
+
+
+def bag_model_files(folder):
+    """Bag model paths in numeric order (bag_model_2 before bag_model_10)."""
+    return [path for _, path in _bag_model_entries(folder)]
+
+
+def _as_2d_float32(X):
+    X = np.asarray(X, dtype=np.float32)
+    if X.ndim == 1:
+        X = X.reshape(1, -1)          # a single row
+    return X
+    
+def model_predictions(models, X):
+    """Prediction from every bagged network, shape (n_models, n_rows)."""
+    X = _as_2d_float32(X)
+    preds = []
+    for m in models:
+        m.eval()
+        preds.append(m.evaluate(X))
+    return np.asarray(preds)
+
+
+def _ensemble_variance(per_model):
+    """Variance across networks; zeros if there is only one network."""
+    if per_model.shape[0] > 1:
+        return np.var(per_model, axis=0, ddof=1)
+    return np.zeros(per_model.shape[1])
+   
+
+def train_bagged(
+    X_train,
+    y_train_true,
+    model_path_folder,
+    n_ingredients=None,          # None -> taken from X_train
+    n_bags=25,
+    bag_proportion=1.0,
+    epochs=50,
+    batch_size=360,
+    lr=0.001,
+    transfer_models=None,
+    random_state=None,           # set an int for reproducible bags and weights
+):
+    X_train = np.asarray(X_train, dtype=np.float32)
+    y_train_true = np.asarray(y_train_true, dtype=np.float32).reshape(-1)  # 1-D targets
+    if X_train.ndim != 2 or len(X_train) != len(y_train_true):
+        raise ValueError("X must be 2-D and have the same number of rows as y.")
+    if n_ingredients is None:
+        n_ingredients = X_train.shape[1]
+    elif n_ingredients != X_train.shape[1]:
+        raise ValueError(f"n_ingredients={n_ingredients} but X has {X_train.shape[1]} columns.")
+
+    rng = np.random.default_rng(random_state)
+    if random_state is not None:
+        torch.manual_seed(random_state)
+
+    if transfer_models:
+        transfer_models = list(transfer_models)          # don't reorder the caller's list
+        if len(transfer_models) != n_bags:
+            raise ValueError("The number of transfer models needs to match the number of bags.")
+        transfer_models = [transfer_models[i] for i in rng.permutation(n_bags)]
+
+    os.makedirs(model_path_folder, exist_ok=True)
+    start_time = time.time()
+    models, avg_mse = [], []
+    n_train_data = int(bag_proportion * len(X_train))
+
+    for b in range(n_bags):
+        print(f"\nBag {b}, p={bag_proportion:.2f}")
+        train_indexes = rng.choice(len(X_train), n_train_data, replace=True)
+        dataset_bag = DatasetAminoAcids(X_train[train_indexes], y_train_true[train_indexes])
+
+        if transfer_models:
+            print(f"Using transfer model: {b}")
+            model = transfer_models[b].to(DEVICE)
+        else:
+            model = NeuralNetwork(lr=lr, n_inputs=n_ingredients).to(DEVICE)
+
+        model.train()
+        for epoch in range(1, epochs + 1):
+            train_loss_epoch, train_mse_epoch = [], []
+            for batch_data in DataLoader(dataset=dataset_bag, batch_size=batch_size, shuffle=True):
+                train_inputs = batch_data[0].to(DEVICE)
+                train_labels = batch_data[1].to(DEVICE).unsqueeze(1)
+                model.optimizer.zero_grad()
+                train_outputs = model.forward(train_inputs)
+                train_loss = model.criterion(train_outputs, train_labels)
+                train_loss.backward()
+                model.optimizer.step()
+                train_loss_epoch.append(train_loss.item())
+                train_mse_epoch.append(model.mse(train_outputs, train_labels).item())
+            tr_l = sum(train_loss_epoch) / len(train_loss_epoch)
+            tr_mse = sum(train_mse_epoch) / len(train_mse_epoch)
+            print(f"\tEPOCH {epoch:2}/{epochs} | Train Loss: {tr_l:.4f}, Train MSE: {tr_mse:.4f}")
+        
+        model.eval()
+        torch.save(model, os.path.join(model_path_folder, f"bag_model_{b}.pkl"))
+        models.append(model)
+        avg_mse.append(tr_mse)
+        
+    # Remove leftover bags from an earlier run with more bags (after all new ones are saved)
+    for idx, path in _bag_model_entries(model_path_folder):
+        if idx >= n_bags:
+            os.remove(path)
+
+    bagged_preds = model_predictions(models, X_train).mean(axis=0)
+    final_r2 = r2_score(y_train_true, bagged_preds)
+    print(f"\nAverage Training MSE ({time.time() - start_time:.1f}s): "
+          f"{sum(avg_mse) / len(avg_mse):.4f}")
+    print(f"Final Bagged Train R2: {final_r2:.4f}\n")
+    
+    return models
+    
+def sample_bagged(models, X, n_samples=1, random_state=None):
+    """
+    Draw predictive samples by picking whole networks at random (like sample_RF).
+
+    Returns
+    -------
+    samples   : (n_samples, n_rows), or (n_rows,) when n_samples == 1
+    variances : (n_rows,) variance across networks
+    """
+    if n_samples < 1:
+        raise ValueError("n_samples must be at least 1.")
+    per_model = model_predictions(models, X)
+    variances = _ensemble_variance(per_model)
+    rng = np.random.default_rng(random_state)
+    samples = per_model[rng.choice(len(per_model), size=n_samples, replace=True)]
+    if n_samples == 1:
+        samples = samples[0]
+    return samples, variances
+
+def predict_bagged(models, X, clip=True):
+    """Exact ensemble mean and per-row variance across networks. Fully reproducible."""
+    per_model = model_predictions(models, X)
+    if clip:
+        per_model = np.clip(per_model, 0.0, 1.0)   # clip BEFORE aggregating
+    return per_model.mean(axis=0), _ensemble_variance(per_model)
 
 
 def accuracy(preds, labels, threshold_value=None, **kwargs):
+    """Fraction of rows where preds and labels fall on the same side of the threshold."""
     if threshold_value is None:
         threshold_value = kwargs.get("threshold")
-    preds = threshold(preds, threshold_value)
-    labels = threshold(labels, threshold_value)
-    acc = ((preds == labels).sum() / preds.shape[0]).item()
-    return acc
-
+    p = preds.detach() >= threshold_value               # no in-place modification
+    l = labels.detach() >= threshold_value
+    return (p == l).float().mean().item()               # Python float
 
 def mean(data):
-    return sum(data) / len(data)
+    return sum(data) / len(data) if data else 0.0      # safe for empty lists
+
+def _batch_stats(model, inputs, labels):
+    outputs = model(inputs)
+    loss = model.criterion(outputs, labels)
+    return outputs, loss
 
 
+def _predict_dataset(model, dataset, batch_size):
+    """Predictions and targets for a whole dataset, as 1-D NumPy arrays."""
+    preds, ys = [], []
+    with torch.no_grad():
+        for inputs, labels in DataLoader(dataset, batch_size=batch_size, shuffle=False):
+            preds.append(model(inputs.to(DEVICE)).cpu().numpy().reshape(-1))
+            ys.append(labels.cpu().numpy().reshape(-1))
+    return np.concatenate(preds), np.concatenate(ys)
+    
 def train(
     model,
     data_train,
@@ -114,255 +280,86 @@ def train(
     optuna_trial=None,
     compute_test_stats=True,
 ):
-    train_loss_means = []
-    train_mse_means = []
-    train_acc_means = []
-    test_loss_means = []
-    test_mse_means = []
-    test_acc_means = []
-    test_mse_moving_avg = []
+    # Make the lr argument take effect (it was previously ignored)
+    for group in model.optimizer.param_groups:
+        group["lr"] = lr
 
-    for epoch in range(1, epochs + 1):  # loop over the dataset multiple times
-        train_loss_epoch = []
-        train_mse_epoch = []
-        train_acc_epoch = []
-        test_loss_epoch = []
-        test_mse_epoch = []
-        test_acc_epoch = []
-
-        train_loader = iter(
-            DataLoader(dataset=data_train, batch_size=batch_size, shuffle=True)
-        )
-        test_loader = iter(
-            DataLoader(dataset=data_test, batch_size=batch_size, shuffle=True)
-        )
-        for i, (train_data, test_data) in enumerate(zip(train_loader, test_loader)):
-            # Train
-            train_inputs = train_data[0].to(DEVICE)
-            train_labels = train_data[1].to(DEVICE).unsqueeze(1)
-
-            # zero the parameter gradients
+    use_test = compute_test_stats and data_test is not None and len(data_test) > 0
+    history = {k: [] for k in ["train_loss", "train_mse", "train_acc",
+                               "test_loss", "test_mse", "test_acc", "test_mse_moving_avg"]}
+                               
+    for epoch in range(1, epochs + 1):
+        # ---- Train: full pass over the training data ----
+        model.train()
+        tr_loss, tr_mse, tr_acc = [], [], []
+        for inputs, labels in DataLoader(data_train, batch_size=batch_size, shuffle=True):
+            inputs = inputs.to(DEVICE)
+            labels = labels.to(DEVICE).reshape(-1, 1)          # (batch, 1) for (n,) or (n, 1) y
             model.optimizer.zero_grad()
-
-            # forward + backward + optimize
-            train_outputs = model.forward(train_inputs)
-            train_loss = model.criterion(train_outputs, train_labels)
-            train_loss.backward()
+            outputs, loss = _batch_stats(model, inputs, labels)
+            loss.backward()
             model.optimizer.step()
+            tr_loss.append(loss.item())
+            tr_mse.append(model.mse(outputs, labels).item())
+            tr_acc.append(accuracy(outputs, labels, model.threshold))
 
-            # compute stats
-            train_mse = model.mse(train_outputs, train_labels)
-            train_acc = accuracy(train_outputs, train_labels, model.threshold)
+        # ---- Test: separate pass, no gradients ----
+        te_loss, te_mse, te_acc = [], [], []
+        if use_test:
+            model.eval()
+            with torch.no_grad():
+                for inputs, labels in DataLoader(data_test, batch_size=batch_size, shuffle=False):
+                    inputs = inputs.to(DEVICE)
+                    labels = labels.to(DEVICE).reshape(-1, 1)
+                    outputs, loss = _batch_stats(model, inputs, labels)
+                    te_loss.append(loss.item())
+                    te_mse.append(model.mse(outputs, labels).item())
+                    te_acc.append(accuracy(outputs, labels, model.threshold))
 
-            # Test
-            if compute_test_stats:
-                test_inputs = test_data[0].to(DEVICE)
-                test_labels = test_data[1].to(DEVICE).unsqueeze(1)
+        for key, values in [("train_loss", tr_loss), ("train_mse", tr_mse), ("train_acc", tr_acc),
+                            ("test_loss", te_loss), ("test_mse", te_mse), ("test_acc", te_acc)]:
+            history[key].append(mean(values))
 
-                # forward
-                test_outputs = model.forward(test_inputs)
-                test_loss = model.criterion(test_outputs, test_labels).item()
-
-                # compute stats
-                test_mse = model.mse(test_outputs, test_labels).item()
-                test_acc = accuracy(test_outputs, test_labels, model.threshold)
-            else:
-                test_loss = 0
-                test_mse = 0
-                test_acc = 0
-
-            train_loss_epoch.append(train_loss.item())
-            train_mse_epoch.append(train_mse.item())
-            train_acc_epoch.append(train_acc.item())
-            test_loss_epoch.append(test_loss)
-            test_mse_epoch.append(test_mse)
-            test_acc_epoch.append(test_acc)
-
-        tr_l = mean(train_loss_epoch)
-        tr_mse = mean(train_mse_epoch)
-        tr_acc = mean(train_acc_epoch)
-        te_l = mean(test_loss_epoch)
-        te_mse = mean(test_mse_epoch)
-        te_acc = mean(test_acc_epoch)
-
-        train_loss_means.append(tr_l)
-        train_mse_means.append(tr_mse)
-        train_acc_means.append(tr_acc)
-        test_loss_means.append(te_l)
-        test_mse_means.append(te_mse)
-        test_acc_means.append(te_acc)
-
-        moving_subset = test_mse_means[-10:]
-        moving_avg_mse = sum(moving_subset) / len(moving_subset)
-        test_mse_moving_avg.append(moving_avg_mse)
+        moving_avg_mse = mean(history["test_mse"][-10:])
+        history["test_mse_moving_avg"].append(moving_avg_mse)
 
         if print_status:
-            print(
-                f"E{epoch}\t| Train(Loss: {round(tr_l, 4)}, MSE: {round(tr_mse, 4)}, ACC: {round(tr_acc, 4)}) | Test(Loss: {round(te_l, 4)}, MSE: {round(te_mse, 4)}, ACC: {round(te_acc, 4)})"
-            )
+            h = {k: v[-1] for k, v in history.items()}
+            print(f"E{epoch}\t| Train(Loss: {h['train_loss']:.4f}, MSE: {h['train_mse']:.4f}, "
+                  f"ACC: {h['train_acc']:.4f}) | Test(Loss: {h['test_loss']:.4f}, "
+                  f"MSE: {h['test_mse']:.4f}, ACC: {h['test_acc']:.4f})")
 
         if optuna_trial:
             optuna_trial.report(moving_avg_mse, epoch)
-            # Handle pruning based on the intermediate value.
             if optuna_trial.should_prune():
                 raise optuna.exceptions.TrialPruned()
 
     if save_plots:
         x = range(1, epochs + 1)
-        plt.figure()
-        plt.plot(x, train_loss_means)
-        plt.plot(x, train_mse_means)
-        plt.plot(x, train_acc_means)
-        plt.plot(x, test_loss_means)
-        plt.plot(x, test_mse_means)
-        plt.plot(x, test_acc_means)
-        plt.plot(x, test_mse_moving_avg)
-        plt.legend(
-            [
-                "train_loss",
-                "train_mse",
-                "train_acc",
-                "test_loss",
-                "test_mse",
-                "test_acc",
-                "test_mse_moving_avg-10",
-            ]
-        )
+        fig = plt.figure()
+        for key, label in [("train_loss", "train_loss"), ("train_mse", "train_mse"),
+                           ("train_acc", "train_acc"), ("test_loss", "test_loss"),
+                           ("test_mse", "test_mse"), ("test_acc", "test_acc"),
+                           ("test_mse_moving_avg", "test_mse_moving_avg-10")]:
+            plt.plot(x, history[key], label=label)
+        plt.legend()
         plt.xlabel("Epoch")
         plt.title("NN performance")
         plt.savefig("result_training_nn.png")
+        plt.close(fig)                                         # avoid figure build-up
 
-    final_moving_avg = test_mse_moving_avg[-1]
+    final_moving_avg = history["test_mse_moving_avg"][-1]
     if print_status:
         print(f"Final 10-Moving Avg Epoch MSE: {final_moving_avg}")
 
-    # Compute final R2 on train and test data
+    # ---- Final R2 on train and test data ----
     model.eval()
-    with torch.no_grad():
-        all_train_X = torch.stack([data_train[i][0] for i in range(len(data_train))]).to(DEVICE)
-        all_train_y = torch.stack([data_train[i][1] for i in range(len(data_train))]).cpu().numpy()
-        train_preds = model.forward(all_train_X).cpu().numpy().flatten()
-        train_r2 = r2_score(all_train_y, train_preds)
+    train_preds, train_y = _predict_dataset(model, data_train, batch_size)
+    if print_status:
+        print(f"Final Train R2: {r2_score(train_y, train_preds):.4f}")
+    if use_test:
+        test_preds, test_y = _predict_dataset(model, data_test, batch_size)
         if print_status:
-            print(f"Final Train R2: {train_r2:.4f}")
-
-        if compute_test_stats and len(data_test) > 0:
-            all_test_X = torch.stack([data_test[i][0] for i in range(len(data_test))]).to(DEVICE)
-            all_test_y = torch.stack([data_test[i][1] for i in range(len(data_test))]).cpu().numpy()
-            test_preds = model.forward(all_test_X).cpu().numpy().flatten()
-            test_r2 = r2_score(all_test_y, test_preds)
-            if print_status:
-                print(f"Final Test R2: {test_r2:.4f}")
+            print(f"Final Test R2: {r2_score(test_y, test_preds):.4f}")
     model.train()
-
     return final_moving_avg
-
-
-def train_bagged(
-    X_train,
-    y_train_true,
-    model_path_folder,
-    n_ingredients=20,
-    n_bags=25,
-    bag_proportion=1.0,
-    epochs=50,
-    batch_size=360,
-    lr=0.001,
-    transfer_models=[],
-):
-
-    if transfer_models:
-        if len(transfer_models) != n_bags:
-            raise "The number of transfer models needs to match the number of bags."
-        else:
-            random.shuffle(transfer_models)
-
-    start_time = time.time()
-    model_paths = []
-    models = []
-    avg_mse = []
-    n_train_data = int(bag_proportion * len(X_train))
-
-    for b in range(n_bags):
-        print(f"\nBag {b}, p={bag_proportion:.2f}")
-
-        train_indexes = np.random.choice(
-            range(len(X_train)), n_train_data, replace=True
-        )
-        X_train_bag = X_train[train_indexes, :]
-        y_train_true_bag = y_train_true[train_indexes]
-        dataset_bag = DatasetAminoAcids(X_train_bag, y_train_true_bag)
-
-        if transfer_models:
-            print(f"Using transfer model: {b}")
-            model = transfer_models[b].to(DEVICE)
-        else:
-            model = NeuralNetwork(lr=lr, n_inputs=n_ingredients).to(DEVICE)
-
-        # Training Model
-        for epoch in range(1, epochs + 1):  # loop over the dataset multiple times
-            train_loss_epoch = []
-            train_mse_epoch = []
-
-            for batch_data in iter(
-                DataLoader(dataset=dataset_bag, batch_size=batch_size, shuffle=True)
-            ):
-                # Train
-                train_inputs = batch_data[0].to(DEVICE)
-                train_labels = batch_data[1].to(DEVICE).unsqueeze(1)
-
-                # zero the parameter gradients
-                model.optimizer.zero_grad()
-
-                # forward + backward + optimize
-                train_outputs = model.forward(train_inputs)
-                train_loss = model.criterion(train_outputs, train_labels)
-                train_loss.backward()
-                model.optimizer.step()
-
-                train_mse = model.mse(train_outputs, train_labels)
-
-                train_loss_epoch.append(train_loss.item())
-                train_mse_epoch.append(train_mse.item())
-
-            tr_l = sum(train_loss_epoch) / len(train_loss_epoch)
-            tr_mse = sum(train_mse_epoch) / len(train_mse_epoch)
-
-            print(
-                f"\tEPOCH {epoch:2}/{epochs} | Train Loss: {tr_l:.4f}, Train MSE: {tr_mse:.4f}"
-            )
-
-        # Save model
-        if not os.path.exists(model_path_folder):
-            os.makedirs(model_path_folder)
-
-        model_path = os.path.join(model_path_folder, f"bag_model_{b}.pkl")
-        torch.save(model, model_path)
-        model_paths.append(model_path)
-        models.append(model)
-        avg_mse.append(tr_mse)
-
-    # Compute final R2 across all bags
-    all_preds = np.zeros((len(X_train), len(models)))
-    for i, m in enumerate(models):
-        all_preds[:, i] = m.evaluate(X_train)
-    bagged_preds = np.mean(all_preds, axis=1)
-    final_r2 = r2_score(y_train_true, bagged_preds)
-
-    end_time = time.time()
-    print(
-        f"\nAverage Training MSE ({end_time - start_time:.1f}s): {sum(avg_mse)/len(avg_mse):.4f}"
-    )
-    print(f"Final Bagged Train R2: {final_r2:.4f}\n")
-    return models
-
-
-def eval_bagged(X, models):
-    preds = np.zeros((len(X), len(models)))
-    for i, model in enumerate(models):
-        y_pred = model.evaluate(X)
-        preds[:, i] = y_pred
-
-    bagged_pred = np.mean(preds, axis=1)
-    bagged_var = np.var(preds, axis=1, ddof=0)
-    return bagged_pred, bagged_var
