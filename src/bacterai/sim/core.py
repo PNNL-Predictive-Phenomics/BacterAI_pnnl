@@ -155,8 +155,8 @@ def rollout_trajectory(model, states, ingredients_pd, n_trajectories, threshold,
             trajectory_states[row_idx, chosen_action] = available_values[row_idx][chosen_action]
 
         # Obtain predicted fitnesses for action taken for each tracjectory
-       # results, _ = model.evaluate(trajectory_states)
-        results, _ = model.predict(trajectory_states)
+        results, _ = model.evaluate(trajectory_states)
+       # results, _ = model.predict(trajectory_states)
 
         # Obtain results below threshold
         no_grows = np.argwhere(results < threshold)[:, 0]
